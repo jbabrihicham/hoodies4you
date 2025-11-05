@@ -1,0 +1,876 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hoodies4You | Premium Comfort Wear</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* Custom font import for aesthetics, though Tailwind defaults to Inter */
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7fafc; /* Light gray background */
+        }
+        /* Style for the custom alert message box */
+        #custom-alert {
+            position: fixed;
+            top: 1rem;
+            right: 1rem;
+            z-index: 1000;
+            max-width: 300px;
+        }
+    </style>
+    <!-- Firebase Imports for App Context -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, collection, query, onSnapshot, updateDoc, deleteDoc, setDoc, getDocs, where } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Firebase Initialization and Auth Setup
+        setLogLevel('Debug');
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+
+        // Global variables for access in the script
+        window.db = db;
+        window.auth = auth;
+        window.userId = null;
+        window.cartItems = [];
+
+        // Sign-in logic
+        onAuthStateChanged(auth, (user) => {
+            if (user) {
+                window.userId = user.uid;
+            } else {
+                window.userId = 'guest-' + crypto.randomUUID(); // Use random ID for unauthenticated user
+            }
+            console.log("App ID:", appId, "User ID:", window.userId);
+            // FIX: Ensure setupCartListener is ONLY called here after userId is reliably set
+            setupCartListener();
+        });
+
+        if (initialAuthToken) {
+            signInWithCustomToken(auth, initialAuthToken).catch(error => {
+                console.error("Error signing in with custom token:", error);
+                signInAnonymously(auth); // Fallback to anonymous
+            });
+        } else {
+            signInAnonymously(auth).catch(error => {
+                console.error("Error signing in anonymously:", error);
+            });
+        }
+        
+        // Firestore Utility Function to get cart path
+        function getCartPath(userId) {
+            // Path uses the Private Data structure for per-user documents
+            return `/artifacts/${appId}/users/${userId}/shopping_carts/cart`;
+        }
+
+        // Firestore Listener for Cart Updates
+        function setupCartListener() {
+            // FIX: Added explicit check to ensure both db and userId are available
+            if (!window.userId || !window.db || !window.auth.currentUser) {
+                console.log("Waiting for user authentication state before setting up cart listener...");
+                return;
+            }
+
+            const cartDocRef = doc(window.db, getCartPath(window.userId));
+            
+            // Listen for real-time updates to the cart document
+            onSnapshot(cartDocRef, (docSnap) => {
+                if (docSnap.exists()) {
+                    const data = docSnap.data();
+                    // Deserialize the items array if it exists
+                    window.cartItems = data.items ? JSON.parse(data.items) : [];
+                } else {
+                    window.cartItems = [];
+                }
+                updateCartUI();
+            }, (error) => {
+                // This block captures the permission error if it still occurs
+                console.error("Error listening to cart changes:", error);
+                alertMessage("Failed to load cart data due to permissions issue.", "error");
+            });
+        }
+        
+        // Global Cart Functions
+        window.addToCart = async (productId, name, price, imageUrl) => {
+            // Re-check authentication state before any database write
+            if (!window.userId || !window.auth.currentUser) {
+                alertMessage("Authentication initializing. Please try again in a moment.", "error");
+                return;
+            }
+            
+            const cartDocRef = doc(window.db, getCartPath(window.userId));
+            const existingItemIndex = window.cartItems.findIndex(item => item.id === productId);
+            
+            let newItems = [...window.cartItems];
+
+            if (existingItemIndex > -1) {
+                // Item exists, increment quantity
+                newItems[existingItemIndex].quantity += 1;
+            } else {
+                // Item is new, add it
+                newItems.push({
+                    id: productId,
+                    name: name,
+                    price: price,
+                    imageUrl: imageUrl,
+                    quantity: 1
+                });
+            }
+
+            try {
+                // Firestore can't handle complex nested arrays easily, so we serialize the array
+                await setDoc(cartDocRef, { items: JSON.stringify(newItems) }, { merge: true });
+                alertMessage(`${name} added to cart!`, 'success');
+            } catch (error) {
+                console.error("Error updating cart:", error);
+                alertMessage("Could not add item to cart due to a server error.", "error");
+            }
+        };
+
+        window.updateCartQuantity = async (productId, delta) => {
+            if (!window.userId || !window.auth.currentUser) return;
+            
+            const cartDocRef = doc(window.db, getCartPath(window.userId));
+            let newItems = [...window.cartItems];
+            const existingItemIndex = newItems.findIndex(item => item.id === productId);
+
+            if (existingItemIndex > -1) {
+                newItems[existingItemIndex].quantity += delta;
+                
+                if (newItems[existingItemIndex].quantity <= 0) {
+                    // Remove item if quantity is zero or less
+                    newItems = newItems.filter(item => item.id !== productId);
+                }
+
+                try {
+                    await setDoc(cartDocRef, { items: JSON.stringify(newItems) }, { merge: true });
+                } catch (error) {
+                    console.error("Error updating quantity:", error);
+                    alertMessage("Could not update item quantity.", "error");
+                }
+            }
+        };
+        
+        window.removeItemFromCart = async (productId) => {
+            if (!window.userId || !window.auth.currentUser) return;
+            
+            const cartDocRef = doc(window.db, getCartPath(window.userId));
+            const newItems = window.cartItems.filter(item => item.id !== productId);
+
+            try {
+                await setDoc(cartDocRef, { items: JSON.stringify(newItems) }, { merge: true });
+                alertMessage("Item removed from cart.", 'info');
+            } catch (error) {
+                console.error("Error removing item:", error);
+                alertMessage("Could not remove item.", "error");
+            }
+        };
+
+
+        // Function to update the cart panel and badge count
+        function updateCartUI() {
+            const cartBadge = document.getElementById('cart-badge');
+            const cartItemsContainer = document.getElementById('cart-items');
+            const cartTotalElement = document.getElementById('cart-total');
+            
+            const totalItems = window.cartItems.reduce((sum, item) => sum + item.quantity, 0);
+            const totalCost = window.cartItems.reduce((sum, item) => sum + (item.quantity * item.price), 0);
+
+            cartBadge.textContent = totalItems;
+            cartBadge.classList.toggle('hidden', totalItems === 0);
+
+            cartItemsContainer.innerHTML = '';
+            
+            if (window.cartItems.length === 0) {
+                cartItemsContainer.innerHTML = '<p class="text-center text-gray-500 py-4">Your cart is empty.</p>';
+            } else {
+                window.cartItems.forEach(item => {
+                    const itemElement = document.createElement('div');
+                    itemElement.className = 'flex items-center justify-between py-3 border-b border-gray-100';
+                    itemElement.innerHTML = `
+                        <div class="flex items-center space-x-3">
+                            <img src="${item.imageUrl}" alt="${item.name}" class="w-12 h-12 object-cover rounded-md">
+                            <div>
+                                <h4 class="font-medium text-gray-800">${item.name}</h4>
+                                <p class="text-sm text-gray-500">$${item.price.toFixed(2)}</p>
+                            </div>
+                        </div>
+                        <div class="flex items-center space-x-2">
+                            <div class="flex items-center border border-gray-300 rounded-lg">
+                                <button onclick="window.updateCartQuantity('${item.id}', -1)" class="p-1 text-gray-600 hover:bg-gray-100 rounded-l-lg">-</button>
+                                <span class="px-2 text-sm">${item.quantity}</span>
+                                <button onclick="window.updateCartQuantity('${item.id}', 1)" class="p-1 text-gray-600 hover:bg-gray-100 rounded-r-lg">+</button>
+                            </div>
+                            <button onclick="window.removeItemFromCart('${item.id}')" class="text-red-500 hover:text-red-700 p-1 rounded-full">
+                                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path></svg>
+                            </button>
+                        </div>
+                    `;
+                    cartItemsContainer.appendChild(itemElement);
+                });
+            }
+
+            cartTotalElement.textContent = `$${totalCost.toFixed(2)}`;
+        }
+    </script>
+</head>
+<body class="text-gray-800">
+
+    <!-- Custom Alert Container (Replaces native alert()) -->
+    <div id="custom-alert"></div>
+
+    <!-- Header and Navigation -->
+    <header class="bg-white shadow-lg sticky top-0 z-20">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex justify-between items-center h-16">
+                <!-- Logo/Title -->
+                <a href="#" class="text-3xl font-extrabold text-indigo-600 tracking-tight">
+                    Hoodies<span class="text-gray-800">4You</span>
+                </a>
+
+                <!-- Desktop Navigation -->
+                <nav class="hidden md:flex space-x-8">
+                    <a href="#shop" class="text-gray-600 hover:text-indigo-600 transition duration-150 font-medium">Shop</a>
+                    <a href="#ai-studio" class="text-gray-600 hover:text-indigo-600 transition duration-150 font-medium">✨ AI Studio</a>
+                    <a href="#about" class="text-gray-600 hover:text-indigo-600 transition duration-150 font-medium">About</a>
+                </nav>
+
+                <!-- Cart Icon and Mobile Menu Button -->
+                <div class="flex items-center space-x-4">
+                    <!-- Shopping Cart Button -->
+                    <button id="cart-button" class="text-gray-600 hover:text-indigo-600 relative p-1 rounded-full focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                        <!-- Shopping Cart Icon (Lucide-react equivalent via SVG) -->
+                        <svg class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 3h2l.4 2M7 13h10l4-8H5.4M7 13L5.4 5M7 13l-2.293 2.293c-.63.63-.184 1.707.707 1.707H17m0 0a2 2 0 100 4 2 2 0 000-4zm-8 2a2 2 0 11-4 0 2 2 0 014 0z" />
+                        </svg>
+                        <span id="cart-badge" class="absolute top-0 right-0 inline-flex items-center justify-center px-2 py-1 text-xs font-bold leading-none text-red-100 transform translate-x-1/2 -translate-y-1/2 bg-red-600 rounded-full hidden">0</span>
+                    </button>
+
+                    <!-- Mobile Menu Button -->
+                    <button id="mobile-menu-button" class="md:hidden text-gray-600 hover:text-indigo-600 p-1 rounded-md focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                        <svg class="h-6 w-6" id="menu-icon" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16" />
+                        </svg>
+                        <svg class="h-6 w-6 hidden" id="close-icon" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Mobile Menu (Hidden by default) -->
+        <div id="mobile-menu" class="hidden md:hidden">
+            <div class="px-2 pt-2 pb-3 space-y-1 sm:px-3 text-center">
+                <a href="#shop" class="block px-3 py-2 rounded-md text-base font-medium text-gray-700 hover:bg-indigo-50 hover:text-indigo-600">Shop</a>
+                <a href="#ai-studio" class="block px-3 py-2 rounded-md text-base font-medium text-gray-700 hover:bg-indigo-50 hover:text-indigo-600">✨ AI Studio</a>
+                <a href="#about" class="block px-3 py-2 rounded-md text-base font-medium text-gray-700 hover:bg-indigo-50 hover:text-indigo-600">About</a>
+            </div>
+        </div>
+    </header>
+    
+    <!-- Shopping Cart Sidebar (Initially Hidden) -->
+    <div id="cart-sidebar" class="fixed top-0 right-0 w-full md:w-96 h-full bg-white shadow-2xl transform translate-x-full transition-transform duration-300 z-30">
+        <div class="flex justify-between items-center p-4 border-b border-gray-200">
+            <h3 class="text-xl font-bold text-indigo-600">Your Cart</h3>
+            <button id="close-cart-button" class="text-gray-500 hover:text-gray-800">
+                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+            </button>
+        </div>
+        <div class="h-5/6 overflow-y-auto p-4" id="cart-items">
+            <!-- Cart items will be dynamically inserted here -->
+            <p class="text-center text-gray-500 py-4">Loading cart...</p>
+        </div>
+        <div class="p-4 border-t border-gray-200 absolute bottom-0 w-full bg-white">
+            <div class="flex justify-between font-bold text-lg mb-4">
+                <span>Total:</span>
+                <span id="cart-total">$0.00</span>
+            </div>
+            <button class="w-full bg-indigo-600 text-white font-bold py-3 rounded-lg hover:bg-indigo-700 transition duration-300 shadow-md">
+                Proceed to Checkout
+            </button>
+        </div>
+    </div>
+
+
+    <!-- Hero Section -->
+    <section class="bg-indigo-600 text-white py-16 md:py-24 rounded-b-xl shadow-xl">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center">
+            <h1 class="text-4xl sm:text-6xl font-extrabold tracking-tight mb-4">
+                Find Your Perfect Fit.
+            </h1>
+            <p class="text-xl sm:text-2xl mb-8 font-light max-w-3xl mx-auto">
+                The ultimate collection of comfortable, stylish hoodies for every occasion.
+            </p>
+            <a href="#shop" class="inline-block bg-white text-indigo-600 font-bold py-3 px-8 rounded-full shadow-lg hover:bg-indigo-100 transition duration-300 transform hover:scale-105">
+                Explore The Collection
+            </a>
+        </div>
+    </section>
+
+    <!-- Product Grid Section -->
+    <section id="shop" class="py-12 md:py-20">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <h2 class="text-3xl font-bold text-center mb-12">Our Trendy Bestsellers</h2>
+
+            <!-- Product Grid -->
+            <div id="product-grid" class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-6 lg:gap-8">
+            
+                <!-- Product Card 1: Streetwear Minimalist -->
+                <div class="bg-white rounded-xl shadow-lg hover:shadow-2xl transition duration-300 ease-in-out overflow-hidden transform hover:-translate-y-1" 
+                     data-id="H001" data-name="Streetwear Minimalist" data-price="20.00" data-image="http://googleusercontent.com/image_collection/image_retrieval/1711825693095475548">
+                    <img src="http://googleusercontent.com/image_collection/image_retrieval/1711825693095475548"
+                         alt="Streetwear Minimalist Hoodie"
+                         onerror="this.src='https://placehold.co/600x600/6b7280/ffffff?text=No+Image'"
+                         class="w-full h-48 object-cover object-center">
+                    <div class="p-4">
+                        <h3 class="text-lg font-semibold truncate mb-1">Streetwear Minimalist</h3>
+                        <p class="text-gray-500 text-sm mb-3">Oversized comfort, muted aesthetic.</p>
+                        <div class="flex justify-between items-center">
+                            <span class="text-xl font-bold text-indigo-600">$20.00</span>
+                            <button onclick="window.addToCart('H001', 'Streetwear Minimalist', 20.00, 'http://googleusercontent.com/image_collection/image_retrieval/1711825693095475548')" 
+                                class="bg-indigo-500 text-white text-sm font-medium py-2 px-3 rounded-lg hover:bg-indigo-700 transition duration-200 shadow-md">
+                                Add to Cart
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Product Card 2: Sun-Faded Vintage -->
+                <div class="bg-white rounded-xl shadow-lg hover:shadow-2xl transition duration-300 ease-in-out overflow-hidden transform hover:-translate-y-1"
+                     data-id="H002" data-name="Sun-Faded Vintage" data-price="20.00" data-image="http://googleusercontent.com/image_collection/image_retrieval/12778085899676810268">
+                    <img src="http://googleusercontent.com/image_collection/image_retrieval/12778085899676810268"
+                         alt="Sun-Faded Vintage Hoodie"
+                         onerror="this.src='https://placehold.co/600x600/584d43/ffffff?text=No+Image'"
+                         class="w-full h-48 object-cover object-center">
+                    <div class="p-4">
+                        <h3 class="text-lg font-semibold truncate mb-1">Sun-Faded Vintage</h3>
+                        <p class="text-gray-500 text-sm mb-3">Distressed look, soft vintage wash.</p>
+                        <div class="flex justify-between items-center">
+                            <span class="text-xl font-bold text-indigo-600">$20.00</span>
+                            <button onclick="window.addToCart('H002', 'Sun-Faded Vintage', 20.00, 'http://googleusercontent.com/image_collection/image_retrieval/12778085899676810268')" 
+                                class="bg-indigo-500 text-white text-sm font-medium py-2 px-3 rounded-lg hover:bg-indigo-700 transition duration-200 shadow-md">
+                                Add to Cart
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Product Card 3: Retro Comet Graphic -->
+                <div class="bg-white rounded-xl shadow-lg hover:shadow-2xl transition duration-300 ease-in-out overflow-hidden transform hover:-translate-y-1"
+                     data-id="H003" data-name="Retro Comet Graphic" data-price="20.00" data-image="http://googleusercontent.com/image_collection/image_retrieval/6725532647012795922">
+                    <img src="http://googleusercontent.com/image_collection/image_retrieval/6725532647012795922"
+                         alt="Retro Comet Graphic Hoodie"
+                         onerror="this.src='https://placehold.co/600x600/f87171/ffffff?text=No+Image'"
+                         class="w-full h-48 object-cover object-center">
+                    <div class="p-4">
+                        <h3 class="text-lg font-semibold truncate mb-1">Retro Comet Graphic</h3>
+                        <p class="text-gray-500 text-sm mb-3">Bold, vibrant Y2K style.</p>
+                        <div class="flex justify-between items-center">
+                            <span class="text-xl font-bold text-indigo-600">$20.00</span>
+                            <button onclick="window.addToCart('H003', 'Retro Comet Graphic', 20.00, 'http://googleusercontent.com/image_collection/image_retrieval/6725532647012795922')" 
+                                class="bg-indigo-500 text-white text-sm font-medium py-2 px-3 rounded-lg hover:bg-indigo-700 transition duration-200 shadow-md">
+                                Add to Cart
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Product Card 4: Textured Cloud Puff -->
+                <div class="bg-white rounded-xl shadow-lg hover:shadow-2xl transition duration-300 ease-in-out overflow-hidden transform hover:-translate-y-1"
+                     data-id="H004" data-name="Textured Cloud Puff" data-price="20.00" data-image="http://googleusercontent.com/image_collection/image_retrieval/12677943851686391255">
+                    <img src="http://googleusercontent.com/image_collection/image_retrieval/12677943851686391255"
+                         alt="Textured Cloud Puff Hoodie"
+                         onerror="this.src='https://placehold.co/600x600/374151/ffffff?text=No+Image'"
+                         class="w-full h-48 object-cover object-center">
+                    <div class="p-4">
+                        <h3 class="text-lg font-semibold truncate mb-1">Textured Cloud Puff</h3>
+                        <p class="text-gray-500 text-sm mb-3">Subtle 3D puff print logo.</p>
+                        <div class="flex justify-between items-center">
+                            <span class="text-xl font-bold text-indigo-600">$20.00</span>
+                            <button onclick="window.addToCart('H004', 'Textured Cloud Puff', 20.00, 'http://googleusercontent.com/image_collection/image_retrieval/12677943851686391255')" 
+                                class="bg-indigo-500 text-white text-sm font-medium py-2 px-3 rounded-lg hover:bg-indigo-700 transition duration-200 shadow-md">
+                                Add to Cart
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- Product Card 5: Lavender Dream -->
+                <div class="bg-white rounded-xl shadow-lg hover:shadow-2xl transition duration-300 ease-in-out overflow-hidden transform hover:-translate-y-1"
+                     data-id="H005" data-name="Lavender Dream" data-price="20.00" data-image="http://googleusercontent.com/image_collection/image_retrieval/10790653937240134198">
+                    <img src="http://googleusercontent.com/image_collection/image_retrieval/10790653937240134198"
+                         alt="Lavender Dream Hoodie"
+                         onerror="this.src='https://placehold.co/600x600/e0b0ff/ffffff?text=No+Image'"
+                         class="w-full h-48 object-cover object-center">
+                    <div class="p-4">
+                        <h3 class="text-lg font-semibold truncate mb-1">Lavender Dream</h3>
+                        <p class="text-gray-500 text-sm mb-3">Soft pastel color, ultra-cozy fleece.</p>
+                        <div class="flex justify-between items-center">
+                            <span class="text-xl font-bold text-indigo-600">$20.00</span>
+                            <button onclick="window.addToCart('H005', 'Lavender Dream', 20.00, 'http://googleusercontent.com/image_collection/image_retrieval/10790653937240134198')" 
+                                class="bg-indigo-500 text-white text-sm font-medium py-2 px-3 rounded-lg hover:bg-indigo-700 transition duration-200 shadow-md">
+                                Add to Cart
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- Product Card 6: Midnight Kanji -->
+                <div class="bg-white rounded-xl shadow-lg hover:shadow-2xl transition duration-300 ease-in-out overflow-hidden transform hover:-translate-y-1"
+                     data-id="H006" data-name="Midnight Kanji" data-price="20.00" data-image="http://googleusercontent.com/image_collection/image_retrieval/17078923062945985860">
+                    <img src="http://googleusercontent.com/image_collection/image_retrieval/17078923062945985860"
+                         alt="Midnight Kanji Hoodie"
+                         onerror="this.src='https://placehold.co/600x600/000000/ffffff?text=No+Image'"
+                         class="w-full h-48 object-cover object-center">
+                    <div class="p-4">
+                        <h3 class="text-lg font-semibold truncate mb-1">Midnight Kanji</h3>
+                        <p class="text-gray-500 text-sm mb-3">Black graphic tee with subtle Japanese text.</p>
+                        <div class="flex justify-between items-center">
+                            <span class="text-xl font-bold text-indigo-600">$20.00</span>
+                            <button onclick="window.addToCart('H006', 'Midnight Kanji', 20.00, 'http://googleusercontent.com/image_collection/image_retrieval/17078923062945985860')" 
+                                class="bg-indigo-500 text-white text-sm font-medium py-2 px-3 rounded-lg hover:bg-indigo-700 transition duration-200 shadow-md">
+                                Add to Cart
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- Product Card 7: Cobalt Half-Zip -->
+                <div class="bg-white rounded-xl shadow-lg hover:shadow-2xl transition duration-300 ease-in-out overflow-hidden transform hover:-translate-y-1"
+                     data-id="H007" data-name="Cobalt Half-Zip" data-price="20.00" data-image="http://googleusercontent.com/image_collection/image_retrieval/4878352032543857419">
+                    <img src="http://googleusercontent.com/image_collection/image_retrieval/4878352032543857419"
+                         alt="Cobalt Half-Zip Hoodie"
+                         onerror="this.src='https://placehold.co/600x600/4c51bf/ffffff?text=No+Image'"
+                         class="w-full h-48 object-cover object-center">
+                    <div class="p-4">
+                        <h3 class="text-lg font-semibold truncate mb-1">Cobalt Half-Zip</h3>
+                        <p class="text-gray-500 text-sm mb-3">Sporty half-zip style in a bold blue.</p>
+                        <div class="flex justify-between items-center">
+                            <span class="text-xl font-bold text-indigo-600">$20.00</span>
+                            <button onclick="window.addToCart('H007', 'Cobalt Half-Zip', 20.00, 'http://googleusercontent.com/image_collection/image_retrieval/4878352032543857419')" 
+                                class="bg-indigo-500 text-white text-sm font-medium py-2 px-3 rounded-lg hover:bg-indigo-700 transition duration-200 shadow-md">
+                                Add to Cart
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                
+                 <!-- Product Card 8: Arctic White Blank -->
+                <div class="bg-white rounded-xl shadow-lg hover:shadow-2xl transition duration-300 ease-in-out overflow-hidden transform hover:-translate-y-1"
+                     data-id="H008" data-name="Arctic White Blank" data-price="20.00" data-image="download.jpeg">
+                    <img src="download.jpeg"
+                         alt="Arctic White Blank Hoodie"
+                         onerror="this.src='https://placehold.co/600x600/ffffff/000000?text=White+Blank'"
+                         class="w-full h-48 object-cover object-center">
+                    <div class="p-4">
+                        <h3 class="text-lg font-semibold truncate mb-1">Arctic White Blank</h3>
+                        <p class="text-gray-500 text-sm mb-3">Simple, high-quality white essential.</p>
+                        <div class="flex justify-between items-center">
+                            <span class="text-xl font-bold text-indigo-600">$20.00</span>
+                            <button onclick="window.addToCart('H008', 'Arctic White Blank', 20.00, 'download.jpeg')" 
+                                class="bg-indigo-500 text-white text-sm font-medium py-2 px-3 rounded-lg hover:bg-indigo-700 transition duration-200 shadow-md">
+                                Add to Cart
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Product Card 9: Shadow Black Classic -->
+                <div class="bg-white rounded-xl shadow-lg hover:shadow-2xl transition duration-300 ease-in-out overflow-hidden transform hover:-translate-y-1"
+                     data-id="H009" data-name="Shadow Black Classic" data-price="20.00" data-image="download.png">
+                    <img src="download.png"
+                         alt="Shadow Black Classic Hoodie"
+                         onerror="this.src='https://placehold.co/600x600/000000/ffffff?text=Black+Blank'"
+                         class="w-full h-48 object-cover object-center">
+                    <div class="p-4">
+                        <h3 class="text-lg font-semibold truncate mb-1">Shadow Black Classic</h3>
+                        <p class="text-gray-500 text-sm mb-3">Essential black, ready for any outfit.</p>
+                        <div class="flex justify-between items-center">
+                            <span class="text-xl font-bold text-indigo-600">$20.00</span>
+                            <button onclick="window.addToCart('H009', 'Shadow Black Classic', 20.00, 'download.png')" 
+                                class="bg-indigo-500 text-white text-sm font-medium py-2 px-3 rounded-lg hover:bg-indigo-700 transition duration-200 shadow-md">
+                                Add to Cart
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- Product Card 10: Cloud Canvas Hood -->
+                <div class="bg-white rounded-xl shadow-lg hover:shadow-2xl transition duration-300 ease-in-out overflow-hidden transform hover:-translate-y-1"
+                     data-id="H010" data-name="Cloud Canvas Hood" data-price="20.00" data-image="31LbtUx26zL._AC_UY1000_.jpg">
+                    <img src="31LbtUx26zL._AC_UY1000_.jpg"
+                         alt="Cloud Canvas Hood"
+                         onerror="this.src='https://placehold.co/600x600/f0f4f8/000000?text=Plain+White'"
+                         class="w-full h-48 object-cover object-center">
+                    <div class="p-4">
+                        <h3 class="text-lg font-semibold truncate mb-1">Cloud Canvas Hood</h3>
+                        <p class="text-gray-500 text-sm mb-3">A versatile, soft white base layer.</p>
+                        <div class="flex justify-between items-center">
+                            <span class="text-xl font-bold text-indigo-600">$20.00</span>
+                            <button onclick="window.addToCart('H010', 'Cloud Canvas Hood', 20.00, '31LbtUx26zL._AC_UY1000_.jpg')" 
+                                class="bg-indigo-500 text-white text-sm font-medium py-2 px-3 rounded-lg hover:bg-indigo-700 transition duration-200 shadow-md">
+                                Add to Cart
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- Product Card 11: Hunter Trail Utility -->
+                <div class="bg-white rounded-xl shadow-lg hover:shadow-2xl transition duration-300 ease-in-out overflow-hidden transform hover:-translate-y-1"
+                     data-id="H011" data-name="Hunter Trail Utility" data-price="20.00" data-image="http://googleusercontent.com/image_collection/image_retrieval/6457104840149095363">
+                    <img src="http://googleusercontent.com/image_collection/image_retrieval/6457104840149095363"
+                         alt="Hunter Trail Utility Hoodie"
+                         onerror="this.src='https://placehold.co/600x600/386641/ffffff?text=No+Image'"
+                         class="w-full h-48 object-cover object-center">
+                    <div class="p-4">
+                        <h3 class="text-lg font-semibold truncate mb-1">Hunter Trail Utility</h3>
+                        <p class="text-gray-500 text-sm mb-3">Rugged hunter green with functional details.</p>
+                        <div class="flex justify-between items-center">
+                            <span class="text-xl font-bold text-indigo-600">$20.00</span>
+                            <button onclick="window.addToCart('H011', 'Hunter Trail Utility', 20.00, 'http://googleusercontent.com/image_collection/image_retrieval/6457104840149095363')" 
+                                class="bg-indigo-500 text-white text-sm font-medium py-2 px-3 rounded-lg hover:bg-indigo-700 transition duration-200 shadow-md">
+                                Add to Cart
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- Product Card 12: Sunset Swirl Tie-Dye -->
+                <div class="bg-white rounded-xl shadow-lg hover:shadow-2xl transition duration-300 ease-in-out overflow-hidden transform hover:-translate-y-1"
+                     data-id="H012" data-name="Sunset Swirl Tie-Dye" data-price="20.00" data-image="http://googleusercontent.com/image_collection/image_retrieval/4754641184821416123">
+                    <img src="http://googleusercontent.com/image_collection/image_retrieval/4754641184821416123"
+                         alt="Sunset Swirl Tie-Dye Hoodie"
+                         onerror="this.src='https://placehold.co/600x600/ff6f61/ffffff?text=No+Image'"
+                         class="w-full h-48 object-cover object-center">
+                    <div class="p-4">
+                        <h3 class="text-lg font-semibold truncate mb-1">Sunset Swirl Tie-Dye</h3>
+                        <p class="text-gray-500 text-sm mb-3">Bold, vibrant graphic for a standout look.</p>
+                        <div class="flex justify-between items-center">
+                            <span class="text-xl font-bold text-indigo-600">$20.00</span>
+                            <button onclick="window.addToCart('H012', 'Sunset Swirl Tie-Dye', 20.00, 'http://googleusercontent.com/image_collection/image_retrieval/4754641184821416123')" 
+                                class="bg-indigo-500 text-white text-sm font-medium py-2 px-3 rounded-lg hover:bg-indigo-700 transition duration-200 shadow-md">
+                                Add to Cart
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- Product Card 13: Terracotta Essentials Zip -->
+                <div class="bg-white rounded-xl shadow-lg hover:shadow-2xl transition duration-300 ease-in-out overflow-hidden transform hover:-translate-y-1"
+                     data-id="H013" data-name="Terracotta Essentials Zip" data-price="20.00" data-image="http://googleusercontent.com/image_collection/image_retrieval/10002720579192963396">
+                    <img src="http://googleusercontent.com/image_collection/image_retrieval/10002720579192963396"
+                         alt="Terracotta Essentials Zip Hoodie"
+                         onerror="this.src='https://placehold.co/600x600/cb6d51/ffffff?text=No+Image'"
+                         class="w-full h-48 object-cover object-center">
+                    <div class="p-4">
+                        <h3 class="text-lg font-semibold truncate mb-1">Terracotta Essentials Zip</h3>
+                        <p class="text-gray-500 text-sm mb-3">Simple, earthy-toned zip-up for layering.</p>
+                        <div class="flex justify-between items-center">
+                            <span class="text-xl font-bold text-indigo-600">$20.00</span>
+                            <button onclick="window.addToCart('H013', 'Terracotta Essentials Zip', 20.00, 'http://googleusercontent.com/image_collection/image_retrieval/10002720579192963396')" 
+                                class="bg-indigo-500 text-white text-sm font-medium py-2 px-3 rounded-lg hover:bg-indigo-700 transition duration-200 shadow-md">
+                                Add to Cart
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+            </div>
+
+            <div class="text-center mt-12">
+                 <a href="#shop" class="inline-block bg-indigo-500 text-white font-bold py-3 px-8 rounded-full shadow-lg hover:bg-indigo-700 transition duration-300 transform hover:scale-105">
+                View All Products
+            </a>
+            </div>
+        </div>
+    </section>
+
+    <!-- === LLM Feature: AI Design Studio === -->
+    <section class="py-12 md:py-20 bg-indigo-50" id="ai-studio">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <h2 class="text-3xl font-bold text-center mb-10 text-indigo-800">✨ AI Design Studio: Marketing Tools</h2>
+
+            <!-- Gemini Feature 1: Product Description Generator -->
+            <div class="bg-white p-8 rounded-xl shadow-2xl mb-12">
+                <h3 class="text-2xl font-semibold mb-4 text-gray-700">1. Generate Product Details</h3>
+                <p class="text-gray-600 mb-4">Describe a new hoodie concept, and let Gemini generate a marketable name and description for your store!</p>
+
+                <textarea id="hoodie-concept" rows="3" class="w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500" placeholder="E.g., A forest green hoodie with a minimalist mountain logo and deep pockets."></textarea>
+
+                <button onclick="generateProductDetails()" class="mt-4 bg-pink-500 text-white font-bold py-3 px-6 rounded-lg hover:bg-pink-600 transition duration-300 shadow-md transform hover:scale-[1.02] active:scale-100 focus:outline-none focus:ring-4 focus:ring-pink-300">
+                    ✨ Generate Product Pitch
+                </button>
+
+                <div id="product-output" class="mt-6 min-h-[50px]">
+                    <!-- AI output goes here -->
+                </div>
+            </div>
+
+            <!-- Gemini Feature 2: Slogan Generator -->
+            <div class="bg-white p-8 rounded-xl shadow-2xl">
+                <h3 class="text-2xl font-semibold mb-4 text-gray-700">2. Generate a Brand Slogan</h3>
+                <p class="text-gray-600 mb-4">Need a new tagline for Hoodies4You?</p>
+
+                <button onclick="generateSlogan()" class="bg-yellow-500 text-gray-800 font-bold py-3 px-6 rounded-lg hover:bg-yellow-600 transition duration-300 shadow-md transform hover:scale-[1.02] active:scale-100 focus:outline-none focus:ring-4 focus:ring-yellow-300">
+                    ✨ Generate Slogan
+                </button>
+
+                <div id="slogan-output" class="mt-6 min-h-[50px]">
+                    <!-- AI output goes here -->
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Feature Section (Placeholder for About/Details) -->
+    <section id="about" class="bg-gray-100 py-16">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="md:flex md:items-center md:justify-between space-y-10 md:space-y-0">
+                <div class="md:w-1/2">
+                    <h2 class="text-3xl font-bold mb-4">Why Choose Hoodies4You?</h2>
+                    <ul class="space-y-3 text-gray-700 list-disc pl-5">
+                        <li class="font-medium">Unmatched Comfort: Made with premium, soft-touch cotton blends.</li>
+                        <li class="font-medium">Sustainable Sourcing: Committed to eco-friendly production methods.</li>
+                        <li class="font-medium">Free Shipping: Enjoy complimentary shipping on all orders over $75.</li>
+                        <li class="font-medium">Perfect Fit Guarantee: Easy returns and exchanges.</li>
+                    </ul>
+                </div>
+                <div class="md:w-1/2 md:pl-10 flex justify-center">
+                    <img src="https://placehold.co/400x300/e0e7ff/4338ca?text=Quality+Assurance"
+                         alt="Quality icon"
+                         class="rounded-xl shadow-xl w-full max-w-sm">
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Footer -->
+    <footer class="bg-gray-800 text-white py-8 mt-12">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center">
+            <p class="mb-4">&copy; 2025 Hoodies4You. All rights reserved. | <a href="#" class="hover:text-indigo-400">Privacy Policy</a></p>
+            <div class="flex justify-center space-x-6 text-xl">
+                <!-- Social Media Icons (Placeholder for Facebook/Instagram) -->
+                <a href="#" class="hover:text-indigo-400">FB</a>
+                <a href="#" class="hover:text-indigo-400">IG</a>
+                <a href="#" class="hover:text-indigo-400">TW</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- JavaScript for Mobile Menu Toggle, Smooth Scrolling, and LLM Integration -->
+    <script>
+        const menuButton = document.getElementById('mobile-menu-button');
+        const mobileMenu = document.getElementById('mobile-menu');
+        const menuIcon = document.getElementById('menu-icon');
+        const closeIcon = document.getElementById('close-icon');
+        const cartButton = document.getElementById('cart-button');
+        const closeCartButton = document.getElementById('close-cart-button');
+        const cartSidebar = document.getElementById('cart-sidebar');
+
+
+        const apiKey = ""; // API key is provided by the canvas environment
+        const geminiApiUrl = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=" + apiKey;
+
+        /**
+         * Custom alert message function (replaces native alert())
+         */
+        function alertMessage(message, type = 'info') {
+            const alertContainer = document.getElementById('custom-alert');
+            const colorMap = {
+                'info': 'bg-blue-100 border-blue-500 text-blue-700',
+                'error': 'bg-red-100 border-red-500 text-red-700',
+                'success': 'bg-green-100 border-green-500 text-green-700'
+            };
+            const colorClass = colorMap[type] || colorMap.info;
+
+            const alertDiv = document.createElement('div');
+            alertDiv.className = `p-4 border-l-4 rounded-lg shadow-lg mb-2 ${colorClass}`;
+            alertDiv.innerHTML = `<p class="font-bold">${type.charAt(0).toUpperCase() + type.slice(1)}:</p><p>${message}</p>`;
+
+            alertContainer.appendChild(alertDiv);
+
+            // Automatically remove the alert after 4 seconds
+            setTimeout(() => {
+                alertDiv.remove();
+            }, 4000);
+        }
+
+        /**
+         * Generic fetch utility with exponential backoff for API calls.
+         */
+        async function retryFetch(url, options, maxRetries = 3, delay = 1000) {
+            for (let i = 0; i < maxRetries; i++) {
+                try {
+                    const response = await fetch(url, options);
+                    if (!response.ok) {
+                        if (response.status === 429 && i < maxRetries - 1) {
+                            await new Promise(resolve => setTimeout(resolve, delay * (2 ** i)));
+                            continue;
+                        }
+                        throw new Error(`HTTP error! status: ${response.status}`);
+                    }
+                    return response;
+                } catch (error) {
+                    if (i === maxRetries - 1) {
+                        throw error;
+                    }
+                    await new Promise(resolve => setTimeout(resolve, delay * (2 ** i)));
+                }
+            }
+        }
+
+        /**
+         * Main function to call the Gemini API.
+         */
+        async function callGeminiApi(systemPrompt, userQuery) {
+            const payload = {
+                contents: [{ parts: [{ text: userQuery }] }],
+                systemInstruction: { parts: [{ text: systemPrompt }] },
+            };
+
+            const options = {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            };
+
+            const response = await retryFetch(geminiApiUrl, options);
+            const result = await response.json();
+
+            const text = result?.candidates?.[0]?.content?.parts?.[0]?.text;
+
+            if (!text) {
+                console.error("Gemini Response Error:", result);
+                throw new Error("Invalid response structure or no text generated.");
+            }
+            return text;
+        }
+
+
+        // === LLM Feature Functions ===
+
+        /**
+         * Feature 1: Generates product name and description based on concept.
+         */
+        async function generateProductDetails() {
+            const concept = document.getElementById('hoodie-concept').value.trim();
+            if (!concept) {
+                alertMessage("Please describe your hoodie idea first.", "error");
+                return;
+            }
+            const outputDiv = document.getElementById('product-output');
+            outputDiv.innerHTML = '<p class="text-indigo-600 font-semibold flex items-center justify-center"><svg class="animate-spin -ml-1 mr-3 h-5 w-5" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg> Generating unique product details...</p>';
+
+            const systemPrompt = "You are a creative e-commerce product marketer for Hoodies4You. Generate a marketable product name and a compelling, benefit-focused description (max 80 words) for a new hoodie based on the user's concept. Format the response as: [Product Name] on the first line, followed by the [Description] on the second line. Do not include any labels like 'Product Name:' or 'Description:'.";
+
+            const userQuery = `Hoodie Concept: ${concept}`;
+
+            try {
+                const response = await callGeminiApi(systemPrompt, userQuery);
+                const [name, ...descriptionParts] = response.split('\n').map(s => s.trim()).filter(s => s.length > 0);
+                const description = descriptionParts.join('\n').trim();
+
+                if (name && description) {
+                    outputDiv.innerHTML = `
+                        <div class="bg-indigo-50 p-6 rounded-lg border border-indigo-200">
+                            <h3 class="text-2xl font-bold text-indigo-700 mb-2">${name}</h3>
+                            <p class="text-gray-700 whitespace-pre-line">${description}</p>
+                        </div>
+                    `;
+                    alertMessage("Product pitch successfully generated!", "success");
+                } else {
+                    outputDiv.innerHTML = '<p class="text-red-500">Could not generate a clear product name and description. Please refine your concept.</p>';
+                    alertMessage("Generation failed: response was unclear.", "error");
+                }
+            } catch (error) {
+                console.error("Gemini API Error:", error);
+                outputDiv.innerHTML = '<p class="text-red-500">An error occurred while contacting the AI. Please try again.</p>';
+                alertMessage("Failed to generate details. Check console for error.", "error");
+            }
+        }
+
+        /**
+         * Feature 2: Generates a brand slogan.
+         */
+        async function generateSlogan() {
+            const outputDiv = document.getElementById('slogan-output');
+            outputDiv.innerHTML = '<p class="text-indigo-600 font-semibold flex items-center justify-center"><svg class="animate-spin -ml-1 mr-3 h-5 w-5" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg> Crafting the perfect tagline...</p>';
+
+            const systemPrompt = "You are a creative marketing expert. Generate one short, catchy, and memorable slogan for an online store named 'Hoodies4You' that sells premium, comfortable hoodies. Output only the slogan text, nothing else, and surround it with quotation marks.";
+            const userQuery = "Generate a new slogan for Hoodies4You.";
+
+            try {
+                const response = await callGeminiApi(systemPrompt, userQuery);
+                outputDiv.innerHTML = `
+                    <div class="bg-yellow-100 p-4 rounded-lg border-l-4 border-yellow-500">
+                        <p class="text-yellow-800 font-bold text-xl text-center">${response.trim()}</p>
+                    </div>
+                `;
+                alertMessage("Slogan successfully generated!", "success");
+            } catch (error) {
+                console.error("Gemini API Error:", error);
+                outputDiv.innerHTML = '<p class="text-red-500">An error occurred while contacting the AI. Please try again.</p>';
+                alertMessage("Failed to generate slogan. Check console for error.", "error");
+            }
+        }
+
+        // === Standard UI/UX Functions ===
+
+        // Toggle mobile menu visibility
+        menuButton.addEventListener('click', () => {
+            const isExpanded = mobileMenu.classList.toggle('hidden');
+            // Toggle icons based on state
+            if (!isExpanded) {
+                menuIcon.classList.add('hidden');
+                closeIcon.classList.remove('hidden');
+            } else {
+                menuIcon.classList.remove('hidden');
+                closeIcon.classList.add('hidden');
+            }
+        });
+
+        // Toggle cart sidebar visibility
+        cartButton.addEventListener('click', () => {
+            cartSidebar.classList.remove('translate-x-full');
+        });
+
+        closeCartButton.addEventListener('click', () => {
+            cartSidebar.classList.add('translate-x-full');
+        });
+
+
+        // Close mobile menu when a link is clicked
+        mobileMenu.querySelectorAll('a').forEach(link => {
+            link.addEventListener('click', () => {
+                mobileMenu.classList.add('hidden');
+                menuIcon.classList.remove('hidden');
+                closeIcon.classList.add('hidden');
+            });
+        });
+
+        // Smooth scrolling for internal links
+        document.querySelectorAll('a[href^="#"]').forEach(anchor => {
+            anchor.addEventListener('click', function (e) {
+                e.preventDefault();
+                document.querySelector(this.getAttribute('href')).scrollIntoView({
+                    behavior: 'smooth'
+                });
+            });
+        });
+        
+    </script>
+
+</body>
+</html>
